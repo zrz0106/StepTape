@@ -32,3 +32,7 @@ $(BUILD)/check: $(CORE) Tests/Check.swift Makefile
 .PHONY: test-cli
 test-cli: all
 	python3 Tests/cli.py $(BIN)/steptape-cli
+
+.PHONY: notarize
+notarize: all
+	sh scripts/notarize.sh "$(APP)"

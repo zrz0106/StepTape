@@ -32,7 +32,7 @@
     make test-cli
     open build/StepTape.app
 
-本地版使用临时签名，没有 Apple 公证。分发给他人时，建议使用源码构建或由发布者签名并公证。
+默认构建与当前 v0.1.1 下载包均使用临时签名，未经 Apple 公证。维护者可按[签名与公证说明](docs/notarization.md)制作独立的发行包。
 
 ## 命令行与 AI 助手
 
