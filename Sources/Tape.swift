@@ -18,10 +18,6 @@ struct Step: Codable, Equatable {
         self.to = to
     }
     var description: String { from.map { "\($0) → \(to)" } ?? "新建文件夹  \(to)" }
-    var caseRename: Bool {
-        guard let from, from != to else { return false }
-        return from.lowercased() == to.lowercased()
-    }
     func map(_ transform: (String) throws -> String) rethrows -> Step {
         try Step(from.map(transform), to: transform(to))
     }
@@ -131,10 +127,12 @@ struct Identity: Hashable {
 struct Entry: Equatable {
     let id: Identity
     let directory: Bool
+    let locked: Bool
     let size: off_t, seconds: Int, nanos: Int
     init(_ s: stat) throws {
         id = Identity(s)
         directory = (s.st_mode & S_IFMT) == S_IFDIR
+        locked = s.st_flags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) != 0
         guard directory || ((s.st_mode & S_IFMT) == S_IFREG && s.st_nlink == 1) else {
             throw Issue("目录包含链接或特殊文件，请选择只含普通文件的文件夹。")
         }
@@ -147,7 +145,13 @@ struct Entry: Equatable {
 struct Snapshot {
     let root: URL
     let id: Identity
+    private let caseSensitive: Bool
     var items: [String: Entry] = [:]
+    func nameKey(_ path: String) -> String { caseSensitive ? path : path.lowercased() }
+    func changesCaseOnly(_ step: Step) -> Bool {
+        guard !caseSensitive, let from = step.from, from != step.to else { return false }
+        return nameKey(from) == nameKey(step.to)
+    }
     init(_ folder: URL) throws {
         root = folder.standardizedFileURL.resolvingSymlinksInPath()
         var s = stat()
@@ -155,6 +159,8 @@ struct Snapshot {
             throw Issue("请选择一个可访问的工作文件夹。")
         }
         id = Identity(s)
+        caseSensitive = try root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            .volumeSupportsCaseSensitiveNames == true
         var failure: Error?
         guard let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isPackageKey],
               options: [.skipsHiddenFiles], errorHandler: { _, error in failure = error; return false }) else {
@@ -196,19 +202,19 @@ struct Snapshot {
         guard remaining.isEmpty else { throw Issue("检测到删除或移出，无法完整录制。") }
         guard !steps.isEmpty || !moves.isEmpty else { throw Issue("没有检测到文件改名、移动或新建文件夹。") }
         guard steps.count + moves.count <= 300 else { throw Issue("请将操作拆成每组不超过 300 步。") }
-        var occupied = Set(items.keys.map { $0.lowercased() })
+        var occupied = Set(items.keys.map(nameKey))
         var directories = Set(items.compactMap { $0.value.directory ? $0.key : nil })
         var pending = steps + moves
         steps.removeAll()
         while !pending.isEmpty {
             guard let i = pending.firstIndex(where: { step in
                 let parent = (step.to as NSString).deletingLastPathComponent
-                return (step.caseRename || !occupied.contains(step.to.lowercased())) && (parent.isEmpty || directories.contains(parent))
+                return (changesCaseOnly(step) || !occupied.contains(nameKey(step.to))) && (parent.isEmpty || directories.contains(parent))
             }) else { throw Issue("无法按顺序回放。请避开循环换名或需要临时中转的移动。") }
             let next = pending.remove(at: i)
-            if let from = next.from { occupied.remove(from.lowercased()) }
+            if let from = next.from { occupied.remove(nameKey(from)) }
             else { directories.insert(next.to) }
-            occupied.insert(next.to.lowercased())
+            occupied.insert(nameKey(next.to))
             steps.append(next)
         }
         return Tape(steps)

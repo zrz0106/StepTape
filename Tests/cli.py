@@ -39,11 +39,20 @@ with tempfile.TemporaryDirectory() as d:
     script.write_text(json.dumps(dict(version=1,steps=[dict(action='mkdir',to='new'),{'action':'move','from':'frozen','to':'new/file'}])))
     subprocess.run(['chflags','uchg',frozen],check=True)
     try:
+        for flags in ([],['--apply']):
+            result=subprocess.run([cli,script,home,*flags],capture_output=True,text=True)
+            assert result.returncode==1 and '已锁定' in result.stderr and not (home/'new').exists() and frozen.read_text()=='原文'
+    finally:
+        subprocess.run(['chflags','nouchg',frozen],check=True)
+    print('PASS 预览与执行均在第一步之前拦截锁定文件')
+    # A per-file ACL can still reject a move after the parent check succeeds.
+    subprocess.run(['chmod','+a','everyone deny delete',frozen],check=True)
+    try:
         result=subprocess.run([cli,script,home,'--apply'],capture_output=True,text=True)
         assert result.returncode==1 and '已回退' in result.stderr and not (home/'new').exists() and frozen.read_text()=='原文'
     finally:
-        subprocess.run(['chflags','nouchg',frozen],check=True)
-    print('PASS 移动锁定文件失败后撤回此前步骤')
+        subprocess.run(['chmod','-N',frozen],check=True)
+    print('PASS 文件权限导致移动失败时完整回退')
     locked = home/'只读'
     locked.mkdir()
     sample = locked/'原件'

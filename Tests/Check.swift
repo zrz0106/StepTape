@@ -71,6 +71,48 @@ struct Check {
         precondition(contents("A") == "甲" && contents("B") == "乙")
         print("PASS 整批撤销前发现重名，移开后重试成功，连续改名可逆")
 
+        var locked = try Replay(batch, [:], snapshot: Snapshot(group)).run()
+        let lockedPath = path("归档/A").path
+        try fm.setAttributes([.immutable:true], ofItemAtPath:lockedPath)
+        reject { try locked.undo() }
+        try fm.setAttributes([.immutable:false], ofItemAtPath:lockedPath)
+        precondition(contents("归档/A") == "甲" && contents("归档/B") == "乙" && contents("B") == nil)
+        try locked.undo()
+        precondition(contents("A") == "甲" && contents("B") == "乙")
+        print("PASS 归档文件被锁定时整批不动，解锁后可重试")
+
+        func setTestACL(_ arguments: [String]) throws {
+            let tool = Process()
+            tool.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            tool.arguments = arguments + [lockedPath]
+            try tool.run()
+            tool.waitUntilExit()
+            precondition(tool.terminationStatus == 0)
+        }
+        var restricted = try Replay(batch, [:], snapshot:Snapshot(group)).run()
+        try setTestACL(["+a", "everyone deny delete"])
+        reject { try restricted.undo() }
+        try setTestACL(["-N"])
+        precondition(contents("归档/B") == "乙" && contents("B") == nil)
+        try restricted.undo()
+        precondition(contents("A") == "甲" && contents("B") == "乙")
+        print("PASS 文件单独禁止移出时，撤销不会先移动其他文件")
+
+        let origin = try make("group/收件")
+        try fm.moveItem(at:path("A"), to:path("收件/A"))
+        let pair = Tape([Step("收件/A", to:"已移出"), Step("B", to:"已改名")])
+        var moved = try Replay(pair, [:], snapshot:Snapshot(group)).run()
+        try fm.moveItem(at:origin, to:path("旧收件"))
+        let replacement = try make("group/收件")
+        reject { try moved.undo() }
+        precondition(contents("已移出") == "甲" && contents("已改名") == "乙" && contents("收件/A") == nil)
+        try fm.removeItem(at:replacement)
+        try fm.moveItem(at:path("旧收件"), to:origin)
+        try moved.undo()
+        precondition(contents("收件/A") == "甲" && contents("B") == "乙")
+        try fm.moveItem(at:path("收件/A"), to:path("A"))
+        print("PASS 不向同名替代目录还原，原目录恢复后可重试")
+
         let nestedTape = Tape([Step(to: "归档"), Step(to: "归档/子目录"), Step("A", to: "归档/子目录/A")])
         var nestedUndo = try Replay(nestedTape, [:], snapshot: Snapshot(group)).run()
         try Data("元数据".utf8).write(to: path("归档/子目录/.DS_Store"))
@@ -131,5 +173,22 @@ struct Check {
         let recovered = try Data(contentsOf:lower)
         precondition(recovered == Data("笔记".utf8))
         print("PASS 先移动文件再创建同名文件夹，撤销后恢复原文件")
+
+        if try single.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames == true {
+            try Data("第二份".utf8).write(to:upper, options:.withoutOverwriting)
+            let both = try Snapshot(single)
+            try fm.moveItem(at:lower, to:other)
+            try fm.moveItem(at:upper, to:lower)
+            let ordered = try both.capture()
+            try fm.moveItem(at:lower, to:upper)
+            try fm.moveItem(at:other, to:lower)
+            var pairReceipt = try Replay(ordered, [:], snapshot:both).run()
+            let movedContents = try Data(contentsOf:lower)
+            precondition(movedContents == Data("第二份".utf8))
+            try pairReceipt.undo()
+            let final = try Snapshot(single)
+            precondition(final.items == both.items)
+            print("PASS 区分大小写时先腾出目标，再执行链式改名与撤销")
+        }
     }
 }
