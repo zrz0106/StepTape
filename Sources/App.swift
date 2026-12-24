@@ -50,14 +50,20 @@ struct Studio: View {
     @LocalState private var problem = ""
     @LocalState private var status = ""
     @LocalState private var dirty = false
+    @LocalState private var activity: String?
+    @LocalState private var operationError: String?
 
-    private func attempt(_ block: () throws -> Void) {
-        do { try block() }
-        catch {
-            let alert = NSAlert()
-            alert.messageText = "未能完成操作"
-            alert.informativeText = error.localizedDescription
-            alert.runModal()
+    // Capture input on the main actor. Only file operations run off the UI thread.
+    private func perform<T: Sendable>(_ message: String, _ operation: @escaping @Sendable () throws -> T,
+                                      then finish: @escaping (T) throws -> Void) {
+        guard activity == nil else { return }
+        activity = message
+        status = ""
+        Task { @MainActor in
+            let result = await Task.detached(priority: .userInitiated, operation: operation).result
+            activity = nil
+            do { try finish(result.get()) }
+            catch { operationError = error.localizedDescription }
         }
     }
     private func confirm(_ message: String, _ detail: String, _ action: String) -> Bool {
@@ -89,15 +95,14 @@ struct Studio: View {
     }
     private func start() {
         guard let url = choose("在此开始录制") else { return }
-        attempt {
-            recording = try Snapshot(url)
+        perform("正在读取文件夹…", { try Snapshot(url) }) { snapshot in
+            recording = snapshot
             NSWorkspace.shared.open(url)
         }
     }
     private func finish() {
         guard let recording else { return }
-        attempt {
-            let next = try recording.capture()
+        perform("正在比较文件变化…", { try recording.capture() }) { next in
             guard replaceable() else { return }
             load(next, "文件整理流程", "刚刚录制")
             self.recording = nil
@@ -108,8 +113,7 @@ struct Studio: View {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.json]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        attempt {
-            let next = try Tape.load(url)
+        perform("正在读取脚本…", { try Tape.load(url) }) { next in
             guard replaceable() else { return }
             load(next, url.deletingPathExtension().lastPathComponent, "本地脚本")
         }
@@ -120,43 +124,53 @@ struct Studio: View {
         panel.nameFieldStringValue = "workflow.json"
         panel.message = "仅保存步骤模板。未替换的文件名会保留，请先检查隐私信息。"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        attempt {
+        perform("正在保存脚本…", { [tape] in
             try tape.encoded().write(to: url, options: .atomic)
+        }) { _ in
             dirty = false
             status = "已导出 \(url.lastPathComponent)"
         }
     }
     private func demo() {
-        attempt {
+        perform("正在准备示例…", { [tape, values] in
             let steps = try tape.resolve(values)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("拾步示例-\(UUID().uuidString.prefix(6))")
             try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
             for path in steps.compactMap(\.from) {
                 try Data("这是用于试跑的示例资料。\n".utf8).write(to: url.appendingPathComponent(path), options: .withoutOverwriting)
             }
-            target = url
-            preview = try Replay(tape, values, snapshot: Snapshot(url))
+            return try Replay(tape, values, snapshot: Snapshot(url))
+        }) { plan in
+            target = plan.snapshot.root
+            preview = plan
         }
     }
     private func plan() {
         guard let target else { return }
-        attempt { preview = try Replay(tape, values, snapshot: Snapshot(target)) }
+        perform("正在检查回放目录…", { [tape, values] in
+            try Replay(tape, values, snapshot: Snapshot(target))
+        }) { preview = $0 }
     }
     private func run(_ pending: Replay) {
         preview = nil
-        attempt {
-            undo = try pending.run()
+        perform("正在回放，请勿修改目录…", { try pending.run() }) { receipt in
+            undo = receipt
             status = "已完成 \(pending.steps.count) 步"
             NSWorkspace.shared.open(pending.snapshot.root)
         }
     }
     private func reverse() {
-        guard let url = undo?.root, confirm("撤销上次回放？", url.path + "\n撤销前会检查全部步骤。发现同名项目时保留当前状态。", "撤销") else { return }
-        attempt {
-            guard let retained = try undo?.undo() else { return }
+        guard let receipt = undo, confirm("撤销上次回放？", receipt.root.path + "\n撤销前会检查全部步骤。发现同名项目时保留当前状态。", "撤销") else { return }
+        perform("正在撤销上次回放…", {
+            var remaining = receipt
+            let result = Result { try remaining.undo() }
+            return (remaining, result)
+        }) { remaining, result in
+            undo = remaining
+            let retained = try result.get()
             undo = nil
             status = retained.isEmpty ? "已撤销上次回放" : "已撤销，保留了含访达元数据的 \(retained.count) 个文件夹"
-            NSWorkspace.shared.open(url)
+            NSWorkspace.shared.open(receipt.root)
         }
     }
 
@@ -196,6 +210,19 @@ struct Studio: View {
             .background(Color(red: 0.95, green: 0.96, blue: 0.975))
         }
         .ignoresSafeArea(.container, edges: .top)
+        .disabled(activity != nil)
+        .overlay {
+            if let activity {
+                ProgressView(activity).padding(24)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.12), radius: 12)
+            }
+        }
+        .alert("未能完成操作", isPresented: Binding(get: { operationError != nil }, set: { if !$0 { operationError = nil } })) {
+            Button("好") { operationError = nil }
+        } message: {
+            Text(operationError ?? "")
+        }
         .sheet(isPresented: $editing) { editor }
         .sheet(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
             if let preview { confirmation(preview) }
@@ -256,7 +283,7 @@ struct Studio: View {
         }.padding(18).background(.white, in: RoundedRectangle(cornerRadius: 16))
     }
     private func rows(_ steps: [Step]) -> some View {
-        VStack(spacing: 0) {
+        LazyVStack(spacing: 0) {
             ForEach(steps.indices, id: \.self) { i in
                 let step = steps[i]
                 if i != 0 { Divider().padding(.leading, 52) }
@@ -315,7 +342,7 @@ struct Studio: View {
     private var editor: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("替换原文并脱敏").font(.title2.bold())
-            Text("将所有路径中完全匹配的原文替换为参数。请用通用词作为参数名。")
+            Text("只替换路径中的原文，保留已有参数名。参数名会公开保存在脚本里。")
             TextField("待替换原文，例如 张三", text: $original)
             TextField("参数名，例如 姓名", text: $key)
             if !problem.isEmpty { Text(problem).foregroundStyle(.red) }

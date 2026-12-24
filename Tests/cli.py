@@ -30,10 +30,20 @@ with tempfile.TemporaryDirectory() as d:
     hidden.mkdir()
     subprocess.run(['chflags','hidden',hidden],check=True)
     script.write_text(json.dumps(dict(version=1,steps=[dict(action='mkdir',to='new'),dict(action='mkdir',to='hidden')])))
-    result=subprocess.run([cli,script,home,'--apply'],capture_output=True,text=True)
-    print(result.stderr)
-    assert result.returncode!=0 and not (home/'new').exists() and hidden.exists() and '已回退' in result.stderr
-    print('PASS 执行中发生冲突时回退')
+    for flags in ([],['--apply']):
+        result=subprocess.run([cli,script,home,*flags],capture_output=True,text=True)
+        assert result.returncode==1 and not (home/'new').exists() and hidden.exists() and '隐藏' in result.stderr
+    print('PASS 预览和执行均提前识别隐藏目标')
+    frozen=home/'frozen'
+    frozen.write_text('原文')
+    script.write_text(json.dumps(dict(version=1,steps=[dict(action='mkdir',to='new'),{'action':'move','from':'frozen','to':'new/file'}])))
+    subprocess.run(['chflags','uchg',frozen],check=True)
+    try:
+        result=subprocess.run([cli,script,home,'--apply'],capture_output=True,text=True)
+        assert result.returncode==1 and '已回退' in result.stderr and not (home/'new').exists() and frozen.read_text()=='原文'
+    finally:
+        subprocess.run(['chflags','nouchg',frozen],check=True)
+    print('PASS 移动锁定文件失败后撤回此前步骤')
     locked = home/'只读'
     locked.mkdir()
     sample = locked/'原件'

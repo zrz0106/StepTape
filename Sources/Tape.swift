@@ -18,6 +18,10 @@ struct Step: Codable, Equatable {
         self.to = to
     }
     var description: String { from.map { "\($0) → \(to)" } ?? "新建文件夹  \(to)" }
+    var caseRename: Bool {
+        guard let from, from != to else { return false }
+        return from.lowercased() == to.lowercased()
+    }
     func map(_ transform: (String) throws -> String) rethrows -> Step {
         try Step(from.map(transform), to: transform(to))
     }
@@ -59,8 +63,8 @@ struct Tape: Codable, Equatable {
         guard keys.count <= 20 else { throw Issue("最多支持 20 个参数。") }
         for key in keys {
             guard let value = values[key], !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !value.contains("/") else { throw Issue("请填写参数「\(key)」，值不能含 /。") }
-            try Self.check(value)
+                  !value.contains("/"), !value.contains("{"), !value.contains("}"),
+                  value.utf8.count <= 255 else { throw Issue("请填写参数「\(key)」，值不能过长或包含 / 和花括号。") }
         }
         return try steps.map { step in
             guard (step.action == .move) == (step.from != nil) else { throw Issue("步骤缺少来源或动作错误。") }
@@ -76,10 +80,21 @@ struct Tape: Codable, Equatable {
         guard !literal.isEmpty, !literal.contains("/"), !literal.contains("{"), !literal.contains("}"),
               key.range(of: #"^[\p{L}\p{N}_]{1,32}\z"#, options: .regularExpression) != nil,
               !parameters.contains(key), !key.contains(literal) else { throw Issue("请用不同于原文的新参数名，仅限文字、数字或下划线。") }
-        let result = Tape(steps.map { $0.map { $0.replacingOccurrences(of: literal, with: "{{\(key)}}") } })
-        guard result != self, result.parameters == (parameters + [key]).sorted(),
-              !result.paths.contains(where: { $0.contains(literal) }) else {
-            throw Issue("未匹配到原文，或它与已有参数名冲突。")
+        // Existing parameter identifiers are part of the template, not literal text.
+        func replace(_ path: String) -> String {
+            let s = path as NSString
+            var cursor = 0, output = ""
+            for token in Self.token.matches(in: path, range: NSRange(location: 0, length: s.length)) {
+                let span = NSRange(location: cursor, length: token.range.location - cursor)
+                output += s.substring(with: span).replacingOccurrences(of: literal, with: "{{\(key)}}")
+                output += s.substring(with: token.range)
+                cursor = NSMaxRange(token.range)
+            }
+            return output + s.substring(from: cursor).replacingOccurrences(of: literal, with: "{{\(key)}}")
+        }
+        let result = Tape(steps.map { $0.map(replace) })
+        guard result != self, result.parameters == (parameters + [key]).sorted() else {
+            throw Issue("未在文件名或文件夹名中匹配到原文。")
         }
         try result.validate()
         return result
@@ -181,19 +196,21 @@ struct Snapshot {
         guard remaining.isEmpty else { throw Issue("检测到删除或移出，无法完整录制。") }
         guard !steps.isEmpty || !moves.isEmpty else { throw Issue("没有检测到文件改名、移动或新建文件夹。") }
         guard steps.count + moves.count <= 300 else { throw Issue("请将操作拆成每组不超过 300 步。") }
-        var occupied = Set(items.keys)
-        for step in steps {
-            guard occupied.insert(step.to).inserted else { throw Issue("新文件夹与原文件同名。") }
+        var occupied = Set(items.keys.map { $0.lowercased() })
+        var directories = Set(items.compactMap { $0.value.directory ? $0.key : nil })
+        var pending = steps + moves
+        steps.removeAll()
+        while !pending.isEmpty {
+            guard let i = pending.firstIndex(where: { step in
+                let parent = (step.to as NSString).deletingLastPathComponent
+                return (step.caseRename || !occupied.contains(step.to.lowercased())) && (parent.isEmpty || directories.contains(parent))
+            }) else { throw Issue("无法按顺序回放。请避开循环换名或需要临时中转的移动。") }
+            let next = pending.remove(at: i)
+            if let from = next.from { occupied.remove(from.lowercased()) }
+            else { directories.insert(next.to) }
+            occupied.insert(next.to.lowercased())
+            steps.append(next)
         }
-        while !moves.isEmpty {
-            guard let i = moves.firstIndex(where: { !occupied.contains($0.to) }) else { throw Issue("不支持循环互换文件名。") }
-            let move = moves.remove(at: i)
-            occupied.remove(move.from!)
-            occupied.insert(move.to)
-            steps.append(move)
-        }
-        let tape = Tape(steps)
-        _ = try Replay(tape, [:], snapshot: self)
-        return tape
+        return Tape(steps)
     }
 }

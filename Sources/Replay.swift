@@ -28,9 +28,19 @@ private struct Folder {
     }
     // Renaming changes both parent directories. A planned folder can only
     // be checked through the existing parent that will create it.
-    func checkAccess(_ steps: [Step], creating: Bool) throws {
+    func checkAccess(_ steps: [Step], before: Snapshot? = nil) throws {
         var checked = Set<String>()
         for step in steps {
+            if let before {
+                // Finder-hidden destinations are absent from the visible snapshot.
+                let parent = (step.to as NSString).deletingLastPathComponent
+                if before.items[step.to] == nil, parent.isEmpty || before.items[parent]?.directory == true,
+                   let existing = try entry(step.to) {
+                    guard step.caseRename, let from = step.from, try entry(from) == existing else {
+                        throw Issue("目标「\(step.to)」已存在，可能是隐藏项目。不会覆盖。")
+                    }
+                }
+            }
             for path in [step.from, step.to].compactMap({ $0 }) {
                 let parent = path.split(separator: "/").dropLast().joined(separator: "/")
                 guard checked.insert(parent).inserted else { continue }
@@ -41,7 +51,7 @@ private struct Folder {
                     }
                 }
             }
-            if creating && step.action == .mkdir { checked.insert(step.to) }
+            if before != nil && step.action == .mkdir { checked.insert(step.to) }
         }
     }
 
@@ -94,7 +104,7 @@ struct Receipt {
     // Simulate in reverse so a chain A → B → C can free B before restoring A.
     private func checkUndo(_ folder: Folder) throws -> Set<String> {
         var retained = Set<String>()
-        try folder.checkAccess(actions.map { $0.0 }, creating: false)
+        try folder.checkAccess(actions.map { $0.0 })
         let paths = Set(actions.flatMap { [$0.0.from, $0.0.to].compactMap { $0 } })
         var present = [String: Entry]()
         for path in paths { present[path] = try folder.entry(path) }
@@ -103,7 +113,7 @@ struct Receipt {
                 throw Issue("「\(step.to)」已变化，请检查后重试。")
             }
             if let original = step.from {
-                guard present[original] == nil else {
+                guard present[original] == nil || (step.caseRename && present[original] == expected) else {
                     throw Issue("原位置「\(original)」已有同名项目。请先移开该项目，再重试。")
                 }
                 present[original] = expected
@@ -159,10 +169,16 @@ struct Replay {
         for step in steps {
             let parent = step.to.split(separator: "/").dropLast().joined(separator: "/")
             guard parent.isEmpty || directories.contains(parent) else { throw Issue("缺少目标文件夹「\(parent)」。") }
-            guard taken.insert(step.to.lowercased()).inserted else { throw Issue("目标「\(step.to)」已存在，不会覆盖。") }
+            if step.caseRename {
+                guard files[step.to] == nil && !directories.contains(step.to) else {
+                    throw Issue("目标「\(step.to)」已存在，不会覆盖。")
+                }
+            } else if !taken.insert(step.to.lowercased()).inserted {
+                throw Issue("目标「\(step.to)」已存在，不会覆盖。")
+            }
             if let from = step.from {
                 guard let entry = files.removeValue(forKey: from) else { throw Issue("找不到源文件「\(from)」。") }
-                taken.remove(from.lowercased())
+                if !step.caseRename { taken.remove(from.lowercased()) }
                 files[step.to] = entry
                 sources.append(entry)
             } else {
@@ -172,7 +188,7 @@ struct Replay {
         }
         let folder = try Folder(snapshot)
         defer { close(folder.fd) }
-        try folder.checkAccess(steps, creating: true)
+        try folder.checkAccess(steps, before: snapshot)
     }
 
     func run() throws -> Receipt {
@@ -180,7 +196,7 @@ struct Replay {
         guard current.id == snapshot.id, current.items == snapshot.items else { throw Issue("预览后目录已变化，请重新预览。") }
         let folder = try Folder(snapshot)
         defer { close(folder.fd) }
-        try folder.checkAccess(steps, creating: true)
+        try folder.checkAccess(steps, before: current)
         var receipt = Receipt(snapshot: snapshot)
         do {
             for (step, source) in zip(steps, sources) {
