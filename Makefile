@@ -6,10 +6,10 @@ CORE = Sources/Tape.swift Sources/Replay.swift
 SWIFTC = xcrun swiftc -O -target $(shell uname -m)-apple-macos14.0 -module-cache-path "$(CACHE)"
 
 .PHONY: all test
-all: $(BIN)/StepTape $(BIN)/steptape-cli Info.plist StepTape.icns
+all: $(BIN)/StepTape $(BIN)/steptape-cli Info.plist StepTape.icns LICENSE
 	mkdir -p $(APP)/Contents/Resources
 	cp Info.plist $(APP)/Contents/
-	cp StepTape.icns $(APP)/Contents/Resources/
+	cp StepTape.icns LICENSE $(APP)/Contents/Resources/
 	codesign --force --sign - $(BIN)/steptape-cli
 	codesign --force --sign - $(APP)
 	codesign --verify --deep --strict $(APP)
