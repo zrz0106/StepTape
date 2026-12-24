@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "steps": [
+    {"action": "mkdir", "to": "{{课程}}"},
+    {"action": "move", "from": "{{课程}}-讲义.txt", "to": "{{课程}}/讲义.txt"},
+    {"action": "move", "from": "{{课程}}-笔记.md", "to": "{{课程}}/笔记.md"}
+  ]
+}
